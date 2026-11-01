@@ -28,6 +28,11 @@
 #                                (without these two, the session data is kept,
 #                                so the Meta debug menu can re-enable ADB
 #                                after a restart)
+#   ./unmetaportal.sh --keep-verifier
+#                                do not turn off the Facebook package verifier
+#                                (app stores such as Aurora then cannot install)
+#   ./unmetaportal.sh --no-extra-apps
+#                                do not install the extra apps (EXTRA_APPS)
 #   ./unmetaportal.sh --apk PATH use a local launcher APK instead of downloading
 #   ./unmetaportal.sh -s SERIAL  target a specific device (also honors
 #                                ANDROID_SERIAL); required when more than one
@@ -173,6 +178,29 @@ RIPLEY_DISABLE_PKGS=(
 # 2026-11-01). Empty = keep the firmware's server.
 NTP_SERVER="162.159.200.123"
 
+# --- Extra apps (all profiles) ---------------------------------------------
+# Installed right after the launcher. Format: "repo|package|grant", where repo
+# is a key of REPO_URLS and grant=1 also gives the app the "install unknown
+# apps" permission (appops REQUEST_INSTALL_PACKAGES). The version is chosen at
+# run time from the repo index: the repo's suggested version if it fits this
+# device (minSdk/maxSdk/ABI), else the newest compatible version below it. The
+# APK is checked against the SHA-256 in the index before install.
+# IzzyOnDroid is used where the app is there; F-Droid Basic and Termux are only
+# in the official F-Droid repo. Not installable from these repos (checked
+# 2026-11-01): Brave (in neither repo) and Verified Apps
+# (org.privacyguides.verifiedapps, IzzyOnDroid, needs API 34).
+declare -A REPO_URLS=(
+  [izzy]="https://apt.izzysoft.de/fdroid/repo"
+  [fdroid]="https://f-droid.org/repo"
+)
+EXTRA_APPS=(
+  "fdroid|org.fdroid.basic|1"
+  "izzy|com.aurora.store|1"
+  "izzy|dev.imranr.obtainium|1"
+  "fdroid|com.termux|0"
+  "izzy|org.eu.exodus_privacy.exodusprivacy|0"
+)
+
 # DO NOT DISABLE — these provide drivers / HAL / framework / input the device
 # needs to boot, take remote input, and drive the camera/mic/display. Disabling
 # them can brick the device until a factory reset. Documentation only:
@@ -202,6 +230,8 @@ HOME_SURFACES=()
 WIPE_PKGS=()
 DISABLE_PKGS=()
 USER_APK=""
+DEVICE_SDK=""
+DEVICE_ABIS=""
 
 # ----------------------------------------------------------------------------
 # Plumbing
@@ -211,6 +241,8 @@ DRY_RUN=0
 ASSUME_YES=0
 MODE="convert"
 RUN_ACCOUNT_CLEANUP=0
+KEEP_VERIFIER=0
+INSTALL_EXTRA_APPS=1
 SERIAL=""       # target device serial (from -s/--serial or ANDROID_SERIAL)
 ADB_ARGS=()     # populated by resolve_device as (-s "$SERIAL")
 
@@ -243,9 +275,11 @@ while [[ $# -gt 0 ]]; do
     --revert)  MODE="revert" ;;
     --remove-accounts) MODE="remove-accounts" ;;
     --with-account-cleanup) RUN_ACCOUNT_CLEANUP=1 ;;
+    --keep-verifier) KEEP_VERIFIER=1 ;;
+    --no-extra-apps) INSTALL_EXTRA_APPS=0 ;;
     --serial|-s) shift; SERIAL="${1:?--serial needs a device serial}" ;;
     --apk)     shift; USER_APK="${1:?--apk needs a path}" ;;
-    -h|--help) sed -n '6,26p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^# Read the CAVEATS/p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
   shift
@@ -264,7 +298,9 @@ preflight() {
   model="$(adb "${ADB_ARGS[@]}" shell getprop ro.product.model 2>/dev/null | tr -d '\r')"
   sdk="$(adb "${ADB_ARGS[@]}" shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r')"
   hw="$(adb "${ADB_ARGS[@]}" shell getprop ro.boot.hardware 2>/dev/null | tr -d '\r')"
-  log "Device: model='${model}' hw='${hw}' sdk=${sdk}"
+  DEVICE_SDK="$sdk"
+  DEVICE_ABIS="$(adb "${ADB_ARGS[@]}" shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r')"
+  log "Device: model='${model}' hw='${hw}' sdk=${sdk} abi=${DEVICE_ABIS}"
 
   select_profile "$model" "$hw"
 
@@ -419,6 +455,77 @@ install_launcher() {
   ok "set-home-activity $LAUNCHER_HOME_ACTIVITY"
   # Let the system pick the panel's natural landscape orientation.
   adbq shell settings put system accelerometer_rotation 1 || true
+}
+
+file_sha256() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+  else sha256sum "$1" | awk '{print $1}'; fi
+}
+
+# Print "<apk url> <sha256> <versionName> <versionCode>" for one package from an
+# F-Droid index-v1.jar, or exit 1 with a reason on stderr.
+resolve_repo_apk() {
+  local jar="$1" repo_url="$2" pkg="$3"
+  python3 -I - "$jar" "$repo_url" "$pkg" "$DEVICE_SDK" "$DEVICE_ABIS" <<'PY'
+import json, sys, zipfile
+jar, repo, pkg, sdk, abis = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4] or 0), set(sys.argv[5].split(","))
+idx = json.loads(zipfile.ZipFile(jar).read("index-v1.json"))
+app = next((a for a in idx["apps"] if a["packageName"] == pkg), None)
+if app is None:
+    sys.exit(f"{pkg} is not in {repo}")
+sugg = int(app.get("suggestedVersionCode") or 0)
+def fits(p):
+    if int(p.get("minSdkVersion", 1)) > sdk: return False
+    if "maxSdkVersion" in p and int(p["maxSdkVersion"]) < sdk: return False
+    native = set(p.get("nativecode", []))
+    return not native or bool(native & abis)
+apks = [p for p in idx["packages"].get(pkg, []) if fits(p) and (not sugg or p["versionCode"] <= sugg)]
+if not apks:
+    sys.exit(f"{pkg}: no version in {repo} fits sdk={sdk} abi={sys.argv[5]}")
+p = max(apks, key=lambda p: p["versionCode"])
+if p.get("hashType") != "sha256":
+    sys.exit(f"{pkg}: index has no sha256 hash")
+print(f"{repo}/{p['apkName']} {p['hash']} {p.get('versionName')} {p['versionCode']}")
+PY
+}
+
+install_extra_apps() {
+  log "Installing extra apps from F-Droid repos"
+  command -v python3 >/dev/null 2>&1 || { warn "python3 not found on this PC. Skipping extra apps."; return 0; }
+  local work repo jar entry pkg grant info url sha vname vcode apk
+  work="$(mktemp -d "${TMPDIR:-/tmp}/unmetaportal-apps.XXXXXX")"
+  declare -A jars=()
+  for repo in "${!REPO_URLS[@]}"; do
+    jar="$work/$repo-index-v1.jar"
+    if curl -fsSL -o "$jar" "${REPO_URLS[$repo]}/index-v1.jar"; then
+      jars[$repo]="$jar"
+    else
+      warn "could not download the index of ${REPO_URLS[$repo]}"
+    fi
+  done
+  for entry in "${EXTRA_APPS[@]}"; do
+    IFS='|' read -r repo pkg grant <<<"$entry"
+    [[ -n "${jars[$repo]:-}" ]] || { warn "skip $pkg (no index for $repo)"; continue; }
+    if ! info="$(resolve_repo_apk "${jars[$repo]}" "${REPO_URLS[$repo]}" "$pkg" 2>&1)"; then
+      warn "skip $pkg: $info"; continue
+    fi
+    read -r url sha vname vcode <<<"$info"
+    log "$pkg $vname ($vcode) from $repo"
+    if [[ $DRY_RUN -eq 1 ]]; then
+      printf '   [dry-run] curl -o %s %s (sha256 %s)\n' "$pkg.apk" "$url" "$sha" >&2
+    else
+      apk="$work/$pkg.apk"
+      curl -fsSL -o "$apk" "$url" || { warn "download failed: $url"; continue; }
+      [[ "$(file_sha256 "$apk")" == "$sha" ]] || { warn "sha256 mismatch for $pkg. Not installed."; continue; }
+    fi
+    adbsh install -r "${apk:-$pkg.apk}" && ok "installed $pkg $vname" \
+      || { warn "install failed for $pkg (older than the installed version?)"; continue; }
+    if [[ "$grant" == "1" ]]; then
+      adbsh shell appops set "$pkg" REQUEST_INSTALL_PACKAGES allow \
+        && ok "$pkg may install apps" || warn "could not grant install permission to $pkg"
+    fi
+  done
+  rm -rf "$work"
 }
 
 disable_home_surfaces() {
@@ -578,16 +685,19 @@ cat <<EOF
 
 This will, on the connected Portal (${PROFILE} profile):
   1. Install ${LAUNCHER_PKG} and make it the home screen
-  2. Disable the Facebook home surface(s) + AbilityCenter
-  3. Disable Messenger/WhatsApp/feed/contacts/etc.
-  4. Optionally wipe Facebook session/app data and remove OS-level Facebook
+  2. Install the extra apps (EXTRA_APPS; skip with --no-extra-apps) and let
+     F-Droid Basic, Aurora Store and Obtainium install apps
+  3. Disable the Facebook home surface(s) + AbilityCenter
+  4. Disable Messenger/WhatsApp/feed/contacts/etc.
+  5. Optionally wipe Facebook session/app data and remove OS-level Facebook
      accounts (--with-account-cleanup). Without it, the session data stays
      on the device so ADB can be re-enabled after a restart.
-  5. Turn off the Facebook package verifier so app stores can install apps
-  6. Set the time server to NTP_SERVER instead of time.facebook.com
-  7. Turn off Android's internet check, so the Wi-Fi network is not disabled
+  6. Turn off the Facebook package verifier so app stores can install apps
+     (skip with --keep-verifier)
+  7. Set the time server to NTP_SERVER instead of time.facebook.com
+  8. Turn off Android's internet check, so the Wi-Fi network is not disabled
      while the clock is still wrong at boot
-  8. Refresh the launcher so the disabled apps disappear from its app list
+  9. Refresh the launcher so the disabled apps disappear from its app list
 
 Reversible with: $0 --revert   (wiped account data is NOT restorable)
 EOF
@@ -595,6 +705,9 @@ confirm "Proceed?"
 
 fetch_launcher
 install_launcher
+if [[ $INSTALL_EXTRA_APPS -eq 1 ]]; then
+  install_extra_apps
+fi
 disable_home_surfaces
 disable_apps
 if [[ $RUN_ACCOUNT_CLEANUP -eq 1 ]]; then
