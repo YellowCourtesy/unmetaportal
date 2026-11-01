@@ -608,6 +608,18 @@ verify
 
 log "Done. The Portal should now boot to ${LAUNCHER_PKG} with no Facebook account UI."
 
+# Two launcher entries belong to com.facebook.alohaapps.settings, which must stay
+# enabled (it holds the Meta debug menu with the ADB toggle). The shell cannot
+# disable single activities, and Lawnchair's hidden-apps list is in its private
+# data, so they can only be hidden by hand. refresh_launcher clears that list.
+if [[ "$PROFILE" == "aloha" ]]; then
+  warn "Hide these two entries by hand in Lawnchair's hidden-apps setting:"
+  warn "  Help      (com.facebook.alohaapps.settings / ...help.HelpActivity)"
+  warn "  Settings  (the one that says \"app isn't installed\";"
+  warn "             com.facebook.alohaapps.settings / ...debug.launcher.MainActivity)"
+  warn "Running this script again clears Lawnchair's settings, so repeat this step."
+fi
+
 # ----------------------------------------------------------------------------
 # CAVEATS (read me)
 # ----------------------------------------------------------------------------
