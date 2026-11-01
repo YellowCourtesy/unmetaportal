@@ -609,18 +609,16 @@ configure_firewall() {
 
 # Turn Bluetooth off and keep it off after restarts (aloha only: the Portal TV
 # remote needs Bluetooth). bluetooth_on is the state BluetoothManagerService
-# restores at boot. The immediate switch-off uses whichever shell command this
-# Android version has; if none works, Bluetooth goes off at the next restart.
+# restores at boot. `svc bluetooth disable` switches it off now (present on the
+# Portal's Android 10; `cmd bluetooth_manager` has no implementation there).
 disable_bluetooth() {
   [[ "$PROFILE" == "aloha" ]] || return 0
   log "Turning Bluetooth off"
   adbsh shell settings put global bluetooth_on 0 \
     && ok "Bluetooth stays off after restart" || warn "could not set bluetooth_on"
-  if adbq shell cmd bluetooth_manager disable || adbq shell svc bluetooth disable; then
-    ok "Bluetooth off now"
-  else
-    warn "no shell command to switch Bluetooth off now; it goes off at the next restart"
-  fi
+  adbq shell svc bluetooth disable \
+    && ok "Bluetooth off now" \
+    || warn "could not switch Bluetooth off now; it goes off at the next restart"
 }
 
 disable_home_surfaces() {
