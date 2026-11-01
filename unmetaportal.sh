@@ -186,9 +186,10 @@ NTP_SERVER="162.159.200.123"
 # device (minSdk/maxSdk/ABI), else the newest compatible version below it. The
 # APK is checked against the SHA-256 in the index before install.
 # IzzyOnDroid is used where the app is there; F-Droid Basic and Termux are only
-# in the official F-Droid repo. Not installable from these repos (checked
-# 2026-11-01): Brave (in neither repo) and Verified Apps
-# (org.privacyguides.verifiedapps, IzzyOnDroid, needs API 34).
+# in the official F-Droid repo. Brave is in neither repo, so repo "brave" means
+# Brave's own GitHub releases (see resolve_brave_apk). Not installable (checked
+# 2026-11-01): Verified Apps (org.privacyguides.verifiedapps, IzzyOnDroid,
+# needs API 34).
 declare -A REPO_URLS=(
   [izzy]="https://apt.izzysoft.de/fdroid/repo"
   [fdroid]="https://f-droid.org/repo"
@@ -197,6 +198,7 @@ EXTRA_APPS=(
   "fdroid|org.fdroid.basic|1"
   "izzy|com.aurora.store|1"
   "izzy|dev.imranr.obtainium|1"
+  "brave|com.brave.browser|1"
   "fdroid|com.termux|0"
   "izzy|org.eu.exodus_privacy.exodusprivacy|0"
 )
@@ -489,8 +491,38 @@ print(f"{repo}/{p['apkName']} {p['hash']} {p.get('versionName')} {p['versionCode
 PY
 }
 
+# Print "<apk url> <sha256> <versionName> -" for Brave from its GitHub releases,
+# or exit 1 with a reason on stderr. Takes the newest release whose name starts
+# with "Release " and that is not marked prerelease: the prerelease flag alone
+# is not reliable (some Nightly builds are not flagged), and a new Release can
+# be flagged prerelease while its APKs are still missing. Brave's wiki
+# recommends Bravearm64Universal.apk for arm64 devices; BraveMonoarm.apk is
+# its 32-bit arm build. The hash is the "digest" GitHub stores for the asset.
+resolve_brave_apk() {
+  local json="$1"
+  python3 -I - "$json" "$DEVICE_ABIS" <<'PY'
+import json, sys
+abis = sys.argv[2].split(",")
+if "arm64-v8a" in abis: want = "Bravearm64Universal.apk"
+elif "armeabi-v7a" in abis: want = "BraveMonoarm.apk"
+else: sys.exit(f"Brave: no APK for abi={sys.argv[2]}")
+for r in json.load(open(sys.argv[1])):
+    if r.get("draft") or r.get("prerelease") or not r.get("name", "").startswith("Release "):
+        continue
+    a = next((a for a in r["assets"] if a["name"] == want), None)
+    if a is None:
+        continue
+    digest = a.get("digest") or ""
+    if not digest.startswith("sha256:"):
+        sys.exit(f"Brave {r['tag_name']}: GitHub has no sha256 digest for {want}")
+    print(f"{a['browser_download_url']} {digest[7:]} {r['tag_name']} -")
+    sys.exit(0)
+sys.exit(f"Brave: no stable release with {want} in the newest releases")
+PY
+}
+
 install_extra_apps() {
-  log "Installing extra apps from F-Droid repos"
+  log "Installing extra apps (IzzyOnDroid, F-Droid, Brave GitHub releases)"
   command -v python3 >/dev/null 2>&1 || { warn "python3 not found on this PC. Skipping extra apps."; return 0; }
   local work repo jar entry pkg grant info url sha vname vcode apk
   work="$(mktemp -d "${TMPDIR:-/tmp}/unmetaportal-apps.XXXXXX")"
@@ -505,9 +537,19 @@ install_extra_apps() {
   done
   for entry in "${EXTRA_APPS[@]}"; do
     IFS='|' read -r repo pkg grant <<<"$entry"
-    [[ -n "${jars[$repo]:-}" ]] || { warn "skip $pkg (no index for $repo)"; continue; }
-    if ! info="$(resolve_repo_apk "${jars[$repo]}" "${REPO_URLS[$repo]}" "$pkg" 2>&1)"; then
-      warn "skip $pkg: $info"; continue
+    if [[ "$repo" == "brave" ]]; then
+      if ! curl -fsSL -o "$work/brave-releases.json" \
+          "https://api.github.com/repos/brave/brave-browser/releases?per_page=30"; then
+        warn "skip $pkg: could not read Brave's GitHub releases"; continue
+      fi
+      if ! info="$(resolve_brave_apk "$work/brave-releases.json" 2>&1)"; then
+        warn "skip $pkg: $info"; continue
+      fi
+    else
+      [[ -n "${jars[$repo]:-}" ]] || { warn "skip $pkg (no index for $repo)"; continue; }
+      if ! info="$(resolve_repo_apk "${jars[$repo]}" "${REPO_URLS[$repo]}" "$pkg" 2>&1)"; then
+        warn "skip $pkg: $info"; continue
+      fi
     fi
     read -r url sha vname vcode <<<"$info"
     log "$pkg $vname ($vcode) from $repo"
@@ -693,7 +735,7 @@ cat <<EOF
 This will, on the connected Portal (${PROFILE} profile):
   1. Install ${LAUNCHER_PKG} and make it the home screen
   2. Install the extra apps (EXTRA_APPS; skip with --no-extra-apps) and let
-     F-Droid Basic, Aurora Store and Obtainium install apps
+     F-Droid Basic, Aurora Store, Obtainium and Brave install apps
   3. Disable the Facebook home surface(s) + AbilityCenter
   4. Disable Messenger/WhatsApp/feed/contacts/etc.
   5. Optionally wipe Facebook session/app data and remove OS-level Facebook
