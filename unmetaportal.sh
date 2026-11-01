@@ -289,7 +289,7 @@ resolve_device() {
   fi
 
   if [[ -n "$requested" ]]; then
-    if ! grep -qx "$requested" <<<"$devices"; then
+    if ! grep -qxF -- "$requested" <<<"$devices"; then
       adb devices -l || true
       die "device '$requested' is not connected/authorized. Pick one of the serials listed above."
     fi
@@ -358,9 +358,14 @@ select_profile() {
 
   # A user-supplied APK overrides the downloaded launcher but still uses the
   # profile's launcher package/home-activity for set-home and verification.
+  # The pinned SHA-256 belongs to the downloaded build, so it does not apply to a
+  # user-supplied APK.
   if [[ -n "$USER_APK" ]]; then
+    [[ -f "$USER_APK" ]] || die "--apk file not found: $USER_APK"
     LAUNCHER_APK="$USER_APK"
     LAUNCHER_URL=""
+    LAUNCHER_SHA256=""
+    warn "using your own APK without hash verification: $USER_APK"
   fi
 
   log "Using '${PROFILE}' profile (launcher ${LAUNCHER_PKG})"
@@ -378,6 +383,10 @@ confirm() {
 # ----------------------------------------------------------------------------
 
 fetch_launcher() {
+  if [[ -n "$USER_APK" ]]; then
+    ok "using launcher APK: $LAUNCHER_APK"
+    return 0
+  fi
   if [[ -f "$LAUNCHER_APK" ]] && verify_sha "$LAUNCHER_APK"; then
     ok "launcher APK already present and verified: $LAUNCHER_APK"
     return 0
@@ -400,8 +409,14 @@ verify_sha() {
 
 install_launcher() {
   log "Installing launcher and setting it as HOME"
-  adbq install -r "$LAUNCHER_APK" && ok "installed $LAUNCHER_PKG"
-  adbq shell cmd package set-home-activity "$LAUNCHER_HOME_ACTIVITY" && ok "set-home-activity $LAUNCHER_HOME_ACTIVITY"
+  # Stop here on failure: the next phases disable the Facebook home surfaces,
+  # which would leave the device with no working home screen.
+  adbsh install -r "$LAUNCHER_APK" \
+    || die "launcher install failed. Nothing was disabled."
+  ok "installed $LAUNCHER_PKG"
+  adbsh shell cmd package set-home-activity "$LAUNCHER_HOME_ACTIVITY" \
+    || die "set-home-activity failed. Nothing was disabled."
+  ok "set-home-activity $LAUNCHER_HOME_ACTIVITY"
   # Let the system pick the panel's natural landscape orientation.
   adbq shell settings put system accelerometer_rotation 1 || true
 }
@@ -473,12 +488,13 @@ refresh_launcher() {
 }
 
 remove_account_records() {
-  local helper_dir helper_remote
+  local helper_dir helper_local helper_remote
   helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  helper_local="$helper_dir/tools/portal-remove-facebook-accounts.sh"
   helper_remote="/data/local/tmp/portal-remove-facebook-accounts.sh"
 
-  if [[ ! -f "$helper_dir/tools/portal-remove-facebook-accounts.sh" ]]; then
-    die "missing helper: $helper_dir/tools/portal-remove-facebook-accounts.sh"
+  if [[ ! -f "$helper_local" ]]; then
+    die "missing helper: $helper_local"
   fi
 
   cat <<EOF
@@ -498,7 +514,7 @@ EOF
 
   log "Preparing Facebook authenticator account cleanup"
   adbq shell pm enable com.facebook.alohaservices.alohausers || true
-  adbq push "$helper_dir/tools/portal-remove-facebook-accounts.sh" "$helper_remote"
+  adbq push "$helper_local" "$helper_remote"
   adbsh shell sh "$helper_remote"
   adbq shell pm disable-user --user 0 com.facebook.alohaservices.alohausers || true
   ok "disabled com.facebook.alohaservices.alohausers"
@@ -508,7 +524,7 @@ verify() {
   [[ $DRY_RUN -eq 1 ]] && return 0
   log "Verifying"
   local home
-  home="$(adb "${ADB_ARGS[@]}" shell cmd package resolve-activity -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | grep -iE 'packageName=' | head -1 | tr -d '\r')"
+  home="$(adb "${ADB_ARGS[@]}" shell cmd package resolve-activity -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | { grep -iE 'packageName=' || true; } | head -1 | tr -d '\r')"
   printf '   HOME resolves to:%s\n' "${home#*packageName=}"
   [[ "$home" == *"$LAUNCHER_PKG"* ]] && ok "launcher is the default home" || warn "launcher is NOT resolving as home — check manually."
   adb "${ADB_ARGS[@]}" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
@@ -526,7 +542,8 @@ verify() {
 
 revert() {
   log "Reverting: re-enabling all Facebook packages and restoring the FB home"
-  for p in "${HOME_SURFACES[@]}" "${DISABLE_PKGS[@]}"; do
+  # alohausers is disabled by the account-cleanup phase, so enable it as well.
+  for p in "${HOME_SURFACES[@]}" "${DISABLE_PKGS[@]}" com.facebook.alohaservices.alohausers; do
     adbq shell pm enable "$p" && ok "enabled $p" || true
   done
   adbq shell cmd package set-home-activity "$FB_HOME_ACTIVITY" || true
