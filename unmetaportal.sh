@@ -179,29 +179,34 @@ RIPLEY_DISABLE_PKGS=(
 NTP_SERVER="162.159.200.123"
 
 # --- Extra apps (all profiles) ---------------------------------------------
-# Installed right after the launcher. Format: "repo|package|grant", where repo
-# is a key of REPO_URLS and grant=1 also gives the app the "install unknown
-# apps" permission (appops REQUEST_INSTALL_PACKAGES). The version is chosen at
-# run time from the repo index: the repo's suggested version if it fits this
-# device (minSdk/maxSdk/ABI), else the newest compatible version below it. The
-# APK is checked against the SHA-256 in the index before install.
-# IzzyOnDroid is used where the app is there; F-Droid Basic and Termux are only
-# in the official F-Droid repo. Brave is in neither repo, so repo "brave" means
-# Brave's own GitHub releases (see resolve_brave_apk). Not installable (checked
-# 2026-11-01): Verified Apps (org.privacyguides.verifiedapps, IzzyOnDroid,
-# needs API 34).
+# Installed right after the launcher. Format: "source|package|grant".
+# source "repo" looks the package up in REPO_ORDER, IzzyOnDroid first, then the
+# official F-Droid repo; source "brave" means Brave's own GitHub releases (Brave
+# is in neither repo, see resolve_brave_apk). grant=1 also gives the app the
+# "install unknown apps" permission (appops REQUEST_INSTALL_PACKAGES).
+# The version is chosen at run time from the repo index: the repo's suggested
+# version if it fits this device (minSdk/maxSdk/ABI), else the newest compatible
+# version below it. The APK is checked against the SHA-256 in the index.
+# Where each app came from on 2026-11-01: IzzyOnDroid - Aurora Store,
+# Obtainium, Exodus; F-Droid only - F-Droid Basic, Termux, RethinkDNS.
+# Not installable: Verified Apps (org.privacyguides.verifiedapps, IzzyOnDroid
+# only, needs API 34).
 declare -A REPO_URLS=(
   [izzy]="https://apt.izzysoft.de/fdroid/repo"
   [fdroid]="https://f-droid.org/repo"
 )
+REPO_ORDER=(izzy fdroid)
 EXTRA_APPS=(
-  "fdroid|org.fdroid.basic|1"
-  "izzy|com.aurora.store|1"
-  "izzy|dev.imranr.obtainium|1"
+  "repo|org.fdroid.basic|1"
+  "repo|com.aurora.store|1"
+  "repo|dev.imranr.obtainium|1"
   "brave|com.brave.browser|1"
-  "fdroid|com.termux|0"
-  "izzy|org.eu.exodus_privacy.exodusprivacy|0"
+  "repo|com.termux|0"
+  "repo|org.eu.exodus_privacy.exodusprivacy|0"
+  "repo|com.celzero.bravedns|0"
 )
+# RethinkDNS is configured by configure_firewall after install.
+FIREWALL_PKG="com.celzero.bravedns"
 
 # DO NOT DISABLE — these provide drivers / HAL / framework / input the device
 # needs to boot, take remote input, and drive the camera/mic/display. Disabling
@@ -527,7 +532,7 @@ install_extra_apps() {
   local work repo jar entry pkg grant info url sha vname vcode apk
   work="$(mktemp -d "${TMPDIR:-/tmp}/unmetaportal-apps.XXXXXX")"
   declare -A jars=()
-  for repo in "${!REPO_URLS[@]}"; do
+  for repo in "${REPO_ORDER[@]}"; do
     jar="$work/$repo-index-v1.jar"
     if curl -fsSL -o "$jar" "${REPO_URLS[$repo]}/index-v1.jar"; then
       jars[$repo]="$jar"
@@ -546,10 +551,17 @@ install_extra_apps() {
         warn "skip $pkg: $info"; continue
       fi
     else
-      [[ -n "${jars[$repo]:-}" ]] || { warn "skip $pkg (no index for $repo)"; continue; }
-      if ! info="$(resolve_repo_apk "${jars[$repo]}" "${REPO_URLS[$repo]}" "$pkg" 2>&1)"; then
-        warn "skip $pkg: $info"; continue
-      fi
+      # IzzyOnDroid first, then F-Droid (REPO_ORDER).
+      local src why=""
+      info=""
+      for src in "${REPO_ORDER[@]}"; do
+        [[ -n "${jars[$src]:-}" ]] || { why+=" no index for $src;"; continue; }
+        if info="$(resolve_repo_apk "${jars[$src]}" "${REPO_URLS[$src]}" "$pkg" 2>&1)"; then
+          repo="$src"; break
+        fi
+        why+=" $info;"; info=""
+      done
+      [[ -n "$info" ]] || { warn "skip $pkg:$why"; continue; }
     fi
     read -r url sha vname vcode <<<"$info"
     log "$pkg $vname ($vcode) from $repo"
@@ -568,6 +580,27 @@ install_extra_apps() {
     fi
   done
   rm -rf "$work"
+}
+
+# RethinkDNS (no-root firewall, local VPN). Pre-approves the VPN consent
+# dialog, makes it the always-on VPN with lockdown ("block connections without
+# VPN", so nothing leaks before it starts), and exempts it from battery
+# optimization so Android does not stop it. Always-on and lockdown take effect
+# after the next restart. The firewall rules themselves are set in the app.
+configure_firewall() {
+  if [[ $DRY_RUN -eq 0 ]] && ! adb "${ADB_ARGS[@]}" shell pm list packages "$FIREWALL_PKG" 2>/dev/null | tr -d '\r' | grep -qx "package:$FIREWALL_PKG"; then
+    warn "$FIREWALL_PKG is not installed. Skipping firewall setup."
+    return 0
+  fi
+  log "Configuring $FIREWALL_PKG as always-on VPN firewall"
+  adbsh shell appops set "$FIREWALL_PKG" ACTIVATE_VPN allow \
+    && ok "VPN consent granted" || warn "could not grant VPN consent"
+  adbsh shell settings put secure always_on_vpn_app "$FIREWALL_PKG" \
+    && ok "always-on VPN app set" || warn "could not set always-on VPN"
+  adbsh shell settings put secure always_on_vpn_lockdown 1 \
+    && ok "lockdown on (no traffic without the VPN)" || warn "could not set lockdown"
+  adbsh shell dumpsys deviceidle whitelist "+$FIREWALL_PKG" >/dev/null \
+    && ok "battery optimization off for $FIREWALL_PKG" || warn "could not exempt from battery optimization"
 }
 
 disable_home_surfaces() {
@@ -685,6 +718,15 @@ verify() {
     [[ "$verifier" == "0" ]] && ok "package verifier is off" \
       || warn "package verifier is still on. App store installs will fail."
   fi
+  if [[ $INSTALL_EXTRA_APPS -eq 1 && "$MODE" == "convert" ]]; then
+    local vpn_app vpn_lock
+    vpn_app="$(adb "${ADB_ARGS[@]}" shell settings get secure always_on_vpn_app 2>/dev/null | tr -d '\r')"
+    vpn_lock="$(adb "${ADB_ARGS[@]}" shell settings get secure always_on_vpn_lockdown 2>/dev/null | tr -d '\r')"
+    printf '   always-on VPN: %s, lockdown: %s\n' "${vpn_app:-unknown}" "${vpn_lock:-unknown}"
+    [[ "$vpn_app" == "$FIREWALL_PKG" && "$vpn_lock" == "1" ]] \
+      && ok "firewall is set as always-on VPN (active after restart)" \
+      || warn "firewall is NOT set as always-on VPN with lockdown"
+  fi
   local account_count
   account_count="$(adb "${ADB_ARGS[@]}" shell dumpsys account 2>/dev/null | sed -n 's/^  Accounts: //p' | head -1 | tr -d '\r')"
   printf '   AccountManager active accounts: %s\n' "${account_count:-unknown}"
@@ -709,6 +751,9 @@ revert() {
   ok "time server reset to the firmware default"
   adbq shell settings delete global captive_portal_mode || true
   ok "Android internet check back to default"
+  adbq shell settings delete secure always_on_vpn_app || true
+  adbq shell settings delete secure always_on_vpn_lockdown || true
+  ok "always-on VPN and lockdown removed"
   ok "FB home restored. (Data wiped by account cleanup is NOT restored.)"
   warn "You may want to: adb uninstall $LAUNCHER_PKG"
 }
@@ -735,7 +780,8 @@ cat <<EOF
 This will, on the connected Portal (${PROFILE} profile):
   1. Install ${LAUNCHER_PKG} and make it the home screen
   2. Install the extra apps (EXTRA_APPS; skip with --no-extra-apps) and let
-     F-Droid Basic, Aurora Store, Obtainium and Brave install apps
+     F-Droid Basic, Aurora Store, Obtainium and Brave install apps;
+     set up RethinkDNS as always-on VPN firewall with lockdown
   3. Disable the Facebook home surface(s) + AbilityCenter
   4. Disable Messenger/WhatsApp/feed/contacts/etc.
   5. Optionally wipe Facebook session/app data and remove OS-level Facebook
@@ -756,6 +802,7 @@ fetch_launcher
 install_launcher
 if [[ $INSTALL_EXTRA_APPS -eq 1 ]]; then
   install_extra_apps
+  configure_firewall
 fi
 disable_home_surfaces
 disable_apps
