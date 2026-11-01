@@ -169,15 +169,6 @@ RIPLEY_DISABLE_PKGS=(
   com.facebook.alohaapps.bugreporter
 )
 
-# --- Time server -----------------------------------------------------------
-# The firmware syncs the clock from time.facebook.com (backup time.android.com).
-# The clock resets to the firmware date at every boot, so a working time sync is
-# required for HTTPS. Settings.Global ntp_server replaces the primary server;
-# the firmware reads it only at boot. An IP address avoids a DNS lookup before
-# the clock is correct. 162.159.200.123 = time.cloudflare.com (resolved
-# 2026-11-01). Empty = keep the firmware's server.
-NTP_SERVER="162.159.200.123"
-
 # --- Extra apps (all profiles) ---------------------------------------------
 # Installed right after the launcher. Format: "source|package|grant".
 # source "repo" looks the package up in REPO_ORDER, IzzyOnDroid first, then the
@@ -207,6 +198,29 @@ EXTRA_APPS=(
 )
 # RethinkDNS is configured by configure_firewall after install.
 FIREWALL_PKG="com.celzero.bravedns"
+
+# --- Bluetooth (Portal / Portal+ only) -------------------------------------
+# The Portal firmware turns Bluetooth on at every boot ("Enabled due to
+# SYSTEM_BOOT"), even with Settings.Global bluetooth_on=0, so that setting is
+# not used. Modes:
+#   disable-package  disable com.android.bluetooth (the Bluetooth service app);
+#                    Bluetooth stays off after restarts. Tested on aloha.
+#   off-now          only switch it off with `svc bluetooth disable`; it comes
+#                    back on at the next restart.
+#   keep             do not touch Bluetooth.
+# Never used on ripley: the Portal TV remote needs Bluetooth.
+BLUETOOTH_MODE="disable-package"
+BLUETOOTH_PKG="com.android.bluetooth"
+
+# --- Time server -----------------------------------------------------------
+# The firmware syncs the clock from time.facebook.com (backup time.android.com).
+# The clock resets to the firmware date at every boot, so a working time sync is
+# required for HTTPS (and for RethinkDNS's encrypted DNS). Settings.Global
+# ntp_server replaces the primary server; the firmware reads it only at boot.
+# An IP address avoids a DNS lookup before the clock is correct.
+# 162.159.200.123 = time.cloudflare.com (resolved 2026-11-01). Empty = keep the
+# firmware's server. Allow this IP for "Android System" in RethinkDNS.
+NTP_SERVER="162.159.200.123"
 
 # DO NOT DISABLE — these provide drivers / HAL / framework / input the device
 # needs to boot, take remote input, and drive the camera/mic/display. Disabling
@@ -607,18 +621,24 @@ configure_firewall() {
     && ok "Android Private DNS off" || warn "could not turn off Private DNS"
 }
 
-# Turn Bluetooth off and keep it off after restarts (aloha only: the Portal TV
-# remote needs Bluetooth). bluetooth_on is the state BluetoothManagerService
-# restores at boot. `svc bluetooth disable` switches it off now (present on the
-# Portal's Android 10; `cmd bluetooth_manager` has no implementation there).
+# Turn Bluetooth off as set by BLUETOOTH_MODE (aloha only). `svc bluetooth
+# disable` works on the Portal's Android 10; `cmd bluetooth_manager` has no
+# implementation there.
 disable_bluetooth() {
   [[ "$PROFILE" == "aloha" ]] || return 0
-  log "Turning Bluetooth off"
-  adbsh shell settings put global bluetooth_on 0 \
-    && ok "Bluetooth stays off after restart" || warn "could not set bluetooth_on"
+  case "$BLUETOOTH_MODE" in
+    keep) return 0 ;;
+    off-now|disable-package) ;;
+    *) warn "unknown BLUETOOTH_MODE '$BLUETOOTH_MODE'; Bluetooth not changed"; return 0 ;;
+  esac
+  log "Turning Bluetooth off ($BLUETOOTH_MODE)"
   adbq shell svc bluetooth disable \
-    && ok "Bluetooth off now" \
-    || warn "could not switch Bluetooth off now; it goes off at the next restart"
+    && ok "Bluetooth off now" || warn "could not switch Bluetooth off now"
+  if [[ "$BLUETOOTH_MODE" == "disable-package" ]]; then
+    adbsh shell pm disable-user --user 0 "$BLUETOOTH_PKG" \
+      && ok "disabled $BLUETOOTH_PKG (Bluetooth stays off after restart)" \
+      || warn "could not disable $BLUETOOTH_PKG"
+  fi
 }
 
 disable_home_surfaces() {
@@ -774,8 +794,7 @@ revert() {
   adbq shell settings delete global private_dns_mode || true
   ok "always-on VPN, lockdown and Private DNS override removed"
   if [[ "$PROFILE" == "aloha" ]]; then
-    adbq shell settings put global bluetooth_on 1 || true
-    ok "Bluetooth set to on (after restart)"
+    adbq shell pm enable "$BLUETOOTH_PKG" && ok "enabled $BLUETOOTH_PKG" || true
   fi
   ok "FB home restored. (Data wiped by account cleanup is NOT restored.)"
   warn "You may want to: adb uninstall $LAUNCHER_PKG"
@@ -816,7 +835,8 @@ This will, on the connected Portal (${PROFILE} profile):
   7. Set the time server to NTP_SERVER instead of time.facebook.com
   8. Turn off Android's internet check, so the Wi-Fi network is not disabled
      while the clock is still wrong at boot
-  9. Turn Bluetooth off (Portal/Portal+ only; the Portal TV remote needs it)
+  9. Turn Bluetooth off (BLUETOOTH_MODE; Portal/Portal+ only, the Portal TV
+     remote needs it)
  10. Refresh the launcher so the disabled apps disappear from its app list
 
 Reversible with: $0 --revert   (wiped account data is NOT restorable)
