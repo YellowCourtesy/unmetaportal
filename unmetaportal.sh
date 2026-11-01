@@ -601,6 +601,26 @@ configure_firewall() {
     && ok "lockdown on (no traffic without the VPN)" || warn "could not set lockdown"
   adbsh shell dumpsys deviceidle whitelist "+$FIREWALL_PKG" >/dev/null \
     && ok "battery optimization off for $FIREWALL_PKG" || warn "could not exempt from battery optimization"
+  # RethinkDNS handles DNS itself; Android's Private DNS ("Automatic" by
+  # default) must be off. The Settings screen for it does not work on Portal.
+  adbsh shell settings put global private_dns_mode off \
+    && ok "Android Private DNS off" || warn "could not turn off Private DNS"
+}
+
+# Turn Bluetooth off and keep it off after restarts (aloha only: the Portal TV
+# remote needs Bluetooth). bluetooth_on is the state BluetoothManagerService
+# restores at boot. The immediate switch-off uses whichever shell command this
+# Android version has; if none works, Bluetooth goes off at the next restart.
+disable_bluetooth() {
+  [[ "$PROFILE" == "aloha" ]] || return 0
+  log "Turning Bluetooth off"
+  adbsh shell settings put global bluetooth_on 0 \
+    && ok "Bluetooth stays off after restart" || warn "could not set bluetooth_on"
+  if adbq shell cmd bluetooth_manager disable || adbq shell svc bluetooth disable; then
+    ok "Bluetooth off now"
+  else
+    warn "no shell command to switch Bluetooth off now; it goes off at the next restart"
+  fi
 }
 
 disable_home_surfaces() {
@@ -753,7 +773,12 @@ revert() {
   ok "Android internet check back to default"
   adbq shell settings delete secure always_on_vpn_app || true
   adbq shell settings delete secure always_on_vpn_lockdown || true
-  ok "always-on VPN and lockdown removed"
+  adbq shell settings delete global private_dns_mode || true
+  ok "always-on VPN, lockdown and Private DNS override removed"
+  if [[ "$PROFILE" == "aloha" ]]; then
+    adbq shell settings put global bluetooth_on 1 || true
+    ok "Bluetooth set to on (after restart)"
+  fi
   ok "FB home restored. (Data wiped by account cleanup is NOT restored.)"
   warn "You may want to: adb uninstall $LAUNCHER_PKG"
 }
@@ -781,7 +806,8 @@ This will, on the connected Portal (${PROFILE} profile):
   1. Install ${LAUNCHER_PKG} and make it the home screen
   2. Install the extra apps (EXTRA_APPS; skip with --no-extra-apps) and let
      F-Droid Basic, Aurora Store, Obtainium and Brave install apps;
-     set up RethinkDNS as always-on VPN firewall with lockdown
+     set up RethinkDNS as always-on VPN firewall with lockdown, and turn
+     off Android Private DNS
   3. Disable the Facebook home surface(s) + AbilityCenter
   4. Disable Messenger/WhatsApp/feed/contacts/etc.
   5. Optionally wipe Facebook session/app data and remove OS-level Facebook
@@ -792,7 +818,8 @@ This will, on the connected Portal (${PROFILE} profile):
   7. Set the time server to NTP_SERVER instead of time.facebook.com
   8. Turn off Android's internet check, so the Wi-Fi network is not disabled
      while the clock is still wrong at boot
-  9. Refresh the launcher so the disabled apps disappear from its app list
+  9. Turn Bluetooth off (Portal/Portal+ only; the Portal TV remote needs it)
+ 10. Refresh the launcher so the disabled apps disappear from its app list
 
 Reversible with: $0 --revert   (wiped account data is NOT restorable)
 EOF
@@ -814,6 +841,7 @@ if [[ $KEEP_VERIFIER -eq 0 ]]; then
 fi
 set_time_server
 disable_network_check
+disable_bluetooth
 refresh_launcher
 verify
 
