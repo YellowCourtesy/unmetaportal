@@ -113,6 +113,18 @@ ALOHA_DISABLE_PKGS=(
   com.facebook.aloha.analytics
   com.facebook.aloha.websafety
   com.facebook.alohaapps.bugreporter
+  # Tested on aloha only (boot and Meta debug-menu ADB still work afterwards):
+  # AOSP search app; opens a broken Google search.
+  com.android.quicksearchbox
+  # "AI service settings" + "Debug camera" launcher entries. Not persistent and
+  # no bound clients when checked.
+  com.facebook.portal.aiservice
+  # AOSP camera app; always crashes because the Portal has only front cameras
+  # and the app requires a back camera.
+  com.android.camera2
+  # Default Chromium browser. It is NOT the system WebView:
+  # dumpsys webviewupdate shows com.facebook.portal.webview as the only one.
+  org.chromium.chrome
 )
 
 # --- ripley (Portal TV) package set ---------------------------------------
@@ -170,6 +182,8 @@ NTP_SERVER="162.159.200.123"
 #   com.facebook.alohainstaller          com.facebook.alohaservices.player2
 #   com.facebook.aloha.fbttsservice      com.facebook.alohasdk.*
 #   com.facebook.alohaapps.controlcenter com.facebook.alohaapps.settings
+#   com.facebook.portal.webview (the only system WebView; apps that show web
+#                               content break without it)
 # ripley-only system/input packages to leave alone as well:
 #   com.facebook.aloha.system.ripleyhome is the home surface (disabled above),
 #   but com.facebook.aloha.system.rcbootflow, com.facebook.aloha.bluetoothremote
