@@ -65,6 +65,7 @@ tiles. The HOME setting lives in PackageManager and survives that refresh.
 ## Requirements
 
 - Android platform-tools with `adb` in `PATH`
+- `curl`, and `python3` for the extra apps (without it they are skipped)
 - Portal connected over USB-C
 - ADB authorized on the Portal
 - The Portal should already have Meta's ADB-enabled firmware/update
@@ -116,6 +117,18 @@ Use your own launcher APK instead of downloading Lawnchair:
 ./unmetaportal.sh --apk /path/to/launcher.apk
 ```
 
+Skip the extra apps and RethinkDNS firewall, or keep the Facebook package
+verifier on:
+
+```sh
+./unmetaportal.sh --no-extra-apps
+./unmetaportal.sh --keep-verifier
+```
+
+Settings at the top of `unmetaportal.sh`: `EXTRA_APPS` (apps to install),
+`NTP_SERVER` (time server, empty keeps the firmware's) and `BLUETOOTH_MODE`
+(`disable-package`, `off-now` or `keep`; Portal/Portal+ only).
+
 Start a single-app kiosk session:
 
 ```sh
@@ -139,11 +152,21 @@ Return to Lawnchair launcher mode:
    - aloha: `com.facebook.alohaapps.launcher`
    - ripley: `com.facebook.aloha.system.ripleyhome`
    - both: `com.facebook.alohaservices.abilitymanager` (AbilityCenter)
-5. Clears Facebook session/app data with `pm clear`.
+5. Installs the extra apps (F-Droid Basic, Aurora Store, Obtainium, Termux,
+   Exodus, Brave and RethinkDNS) and sets up RethinkDNS as an always-on VPN
+   firewall with lockdown. Skip with `--no-extra-apps`.
 6. Disables account-facing Facebook apps such as Messenger, WhatsApp, feed,
-   contacts, and presence.
-7. Refreshes the launcher's app list so the disabled apps stop showing as tiles.
-8. Verifies the launcher and AccountManager state.
+   contacts, and presence. On aloha it also disables the AOSP search, camera
+   and Chromium apps and the AI service entries.
+7. Keeps the Facebook session data, so the Meta debug menu can re-enable ADB
+   after a restart. `--with-account-cleanup` wipes it and removes the accounts.
+8. Turns off the Facebook package verifier so app stores can install apps.
+   Skip with `--keep-verifier`.
+9. Sets the time server to `NTP_SERVER` and turns off Android's internet check,
+   so Wi-Fi is not disabled at boot while the clock is still wrong.
+10. Turns Bluetooth off on Portal/Portal+ (`BLUETOOTH_MODE`).
+11. Refreshes the launcher's app list so the disabled apps stop showing as tiles.
+12. Verifies the launcher, package verifier and AccountManager state.
 
 Both Portal home surfaces matter. If only one is disabled, the framework can
 fall back to AbilityCenter instead of the third-party launcher.
