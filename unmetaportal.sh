@@ -636,6 +636,13 @@ verify() {
   [[ "$home" == *"$LAUNCHER_PKG"* ]] && ok "launcher is the default home" || warn "launcher is NOT resolving as home — check manually."
   adb "${ADB_ARGS[@]}" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
   adb "${ADB_ARGS[@]}" shell input keyevent KEYCODE_HOME   >/dev/null 2>&1 || true
+  if [[ $KEEP_VERIFIER -eq 0 && "$MODE" == "convert" ]]; then
+    local verifier
+    verifier="$(adb "${ADB_ARGS[@]}" shell settings get global package_verifier_enable 2>/dev/null | tr -d '\r')"
+    printf '   package_verifier_enable: %s\n' "${verifier:-unknown}"
+    [[ "$verifier" == "0" ]] && ok "package verifier is off" \
+      || warn "package verifier is still on. App store installs will fail."
+  fi
   local account_count
   account_count="$(adb "${ADB_ARGS[@]}" shell dumpsys account 2>/dev/null | sed -n 's/^  Accounts: //p' | head -1 | tr -d '\r')"
   printf '   AccountManager active accounts: %s\n' "${account_count:-unknown}"
@@ -713,7 +720,9 @@ disable_apps
 if [[ $RUN_ACCOUNT_CLEANUP -eq 1 ]]; then
   remove_account_records
 fi
-disable_package_verifier
+if [[ $KEEP_VERIFIER -eq 0 ]]; then
+  disable_package_verifier
+fi
 set_time_server
 disable_network_check
 refresh_launcher
