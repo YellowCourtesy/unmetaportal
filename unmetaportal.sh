@@ -28,6 +28,11 @@
 #                                (without these two, the session data is kept,
 #                                so the Meta debug menu can re-enable ADB
 #                                after a restart)
+#   ./unmetaportal.sh --keep-verifier
+#                                do not turn off the Facebook package verifier
+#                                (app stores such as Aurora then cannot install)
+#   ./unmetaportal.sh --no-extra-apps
+#                                do not install the extra apps (EXTRA_APPS)
 #   ./unmetaportal.sh --apk PATH use a local launcher APK instead of downloading
 #   ./unmetaportal.sh -s SERIAL  target a specific device (also honors
 #                                ANDROID_SERIAL); required when more than one
@@ -113,6 +118,18 @@ ALOHA_DISABLE_PKGS=(
   com.facebook.aloha.analytics
   com.facebook.aloha.websafety
   com.facebook.alohaapps.bugreporter
+  # Tested on aloha only (boot and Meta debug-menu ADB still work afterwards):
+  # AOSP search app; opens a broken Google search.
+  com.android.quicksearchbox
+  # "AI service settings" + "Debug camera" launcher entries. Not persistent and
+  # no bound clients when checked.
+  com.facebook.portal.aiservice
+  # AOSP camera app; always crashes because the Portal has only front cameras
+  # and the app requires a back camera.
+  com.android.camera2
+  # Default Chromium browser. It is NOT the system WebView:
+  # dumpsys webviewupdate shows com.facebook.portal.webview as the only one.
+  org.chromium.chrome
 )
 
 # --- ripley (Portal TV) package set ---------------------------------------
@@ -152,6 +169,59 @@ RIPLEY_DISABLE_PKGS=(
   com.facebook.alohaapps.bugreporter
 )
 
+# --- Extra apps (all profiles) ---------------------------------------------
+# Installed right after the launcher. Format: "source|package|grant".
+# source "repo" looks the package up in REPO_ORDER, IzzyOnDroid first, then the
+# official F-Droid repo; source "brave" means Brave's own GitHub releases (Brave
+# is in neither repo, see resolve_brave_apk). grant=1 also gives the app the
+# "install unknown apps" permission (appops REQUEST_INSTALL_PACKAGES).
+# The version is chosen at run time from the repo index: the repo's suggested
+# version if it fits this device (minSdk/maxSdk/ABI), else the newest compatible
+# version below it. The APK is checked against the SHA-256 in the index.
+# Where each app came from on 2026-11-01: IzzyOnDroid - Aurora Store,
+# Obtainium, Exodus; F-Droid only - F-Droid Basic, Termux, RethinkDNS.
+# Not installable: Verified Apps (org.privacyguides.verifiedapps, IzzyOnDroid
+# only, needs API 34).
+declare -A REPO_URLS=(
+  [izzy]="https://apt.izzysoft.de/fdroid/repo"
+  [fdroid]="https://f-droid.org/repo"
+)
+REPO_ORDER=(izzy fdroid)
+EXTRA_APPS=(
+  "repo|org.fdroid.basic|1"
+  "repo|com.aurora.store|1"
+  "repo|dev.imranr.obtainium|1"
+  "brave|com.brave.browser|1"
+  "repo|com.termux|0"
+  "repo|org.eu.exodus_privacy.exodusprivacy|0"
+  "repo|com.celzero.bravedns|0"
+)
+# RethinkDNS is configured by configure_firewall after install.
+FIREWALL_PKG="com.celzero.bravedns"
+
+# --- Bluetooth (Portal / Portal+ only) -------------------------------------
+# The Portal firmware turns Bluetooth on at every boot ("Enabled due to
+# SYSTEM_BOOT"), even with Settings.Global bluetooth_on=0, so that setting is
+# not used. Modes:
+#   disable-package  disable com.android.bluetooth (the Bluetooth service app);
+#                    Bluetooth stays off after restarts. Tested on aloha.
+#   off-now          only switch it off with `svc bluetooth disable`; it comes
+#                    back on at the next restart.
+#   keep             do not touch Bluetooth.
+# Never used on ripley: the Portal TV remote needs Bluetooth.
+BLUETOOTH_MODE="disable-package"
+BLUETOOTH_PKG="com.android.bluetooth"
+
+# --- Time server -----------------------------------------------------------
+# The firmware syncs the clock from time.facebook.com (backup time.android.com).
+# The clock resets to the firmware date at every boot, so a working time sync is
+# required for HTTPS (and for RethinkDNS's encrypted DNS). Settings.Global
+# ntp_server replaces the primary server; the firmware reads it only at boot.
+# An IP address avoids a DNS lookup before the clock is correct.
+# 162.159.200.123 = time.cloudflare.com (resolved 2026-11-01). Empty = keep the
+# firmware's server. Allow this IP for "Android System" in RethinkDNS.
+NTP_SERVER="162.159.200.123"
+
 # DO NOT DISABLE — these provide drivers / HAL / framework / input the device
 # needs to boot, take remote input, and drive the camera/mic/display. Disabling
 # them can brick the device until a factory reset. Documentation only:
@@ -161,6 +231,8 @@ RIPLEY_DISABLE_PKGS=(
 #   com.facebook.alohainstaller          com.facebook.alohaservices.player2
 #   com.facebook.aloha.fbttsservice      com.facebook.alohasdk.*
 #   com.facebook.alohaapps.controlcenter com.facebook.alohaapps.settings
+#   com.facebook.portal.webview (the only system WebView; apps that show web
+#                               content break without it)
 # ripley-only system/input packages to leave alone as well:
 #   com.facebook.aloha.system.ripleyhome is the home surface (disabled above),
 #   but com.facebook.aloha.system.rcbootflow, com.facebook.aloha.bluetoothremote
@@ -179,6 +251,8 @@ HOME_SURFACES=()
 WIPE_PKGS=()
 DISABLE_PKGS=()
 USER_APK=""
+DEVICE_SDK=""
+DEVICE_ABIS=""
 
 # ----------------------------------------------------------------------------
 # Plumbing
@@ -188,6 +262,8 @@ DRY_RUN=0
 ASSUME_YES=0
 MODE="convert"
 RUN_ACCOUNT_CLEANUP=0
+KEEP_VERIFIER=0
+INSTALL_EXTRA_APPS=1
 SERIAL=""       # target device serial (from -s/--serial or ANDROID_SERIAL)
 ADB_ARGS=()     # populated by resolve_device as (-s "$SERIAL")
 
@@ -220,9 +296,11 @@ while [[ $# -gt 0 ]]; do
     --revert)  MODE="revert" ;;
     --remove-accounts) MODE="remove-accounts" ;;
     --with-account-cleanup) RUN_ACCOUNT_CLEANUP=1 ;;
+    --keep-verifier) KEEP_VERIFIER=1 ;;
+    --no-extra-apps) INSTALL_EXTRA_APPS=0 ;;
     --serial|-s) shift; SERIAL="${1:?--serial needs a device serial}" ;;
     --apk)     shift; USER_APK="${1:?--apk needs a path}" ;;
-    -h|--help) sed -n '6,26p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^# Read the CAVEATS/p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
   shift
@@ -241,7 +319,9 @@ preflight() {
   model="$(adb "${ADB_ARGS[@]}" shell getprop ro.product.model 2>/dev/null | tr -d '\r')"
   sdk="$(adb "${ADB_ARGS[@]}" shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r')"
   hw="$(adb "${ADB_ARGS[@]}" shell getprop ro.boot.hardware 2>/dev/null | tr -d '\r')"
-  log "Device: model='${model}' hw='${hw}' sdk=${sdk}"
+  DEVICE_SDK="$sdk"
+  DEVICE_ABIS="$(adb "${ADB_ARGS[@]}" shell getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r')"
+  log "Device: model='${model}' hw='${hw}' sdk=${sdk} abi=${DEVICE_ABIS}"
 
   select_profile "$model" "$hw"
 
@@ -266,7 +346,7 @@ resolve_device() {
   fi
 
   if [[ -n "$requested" ]]; then
-    if ! grep -qx "$requested" <<<"$devices"; then
+    if ! grep -qxF -- "$requested" <<<"$devices"; then
       adb devices -l || true
       die "device '$requested' is not connected/authorized. Pick one of the serials listed above."
     fi
@@ -335,9 +415,14 @@ select_profile() {
 
   # A user-supplied APK overrides the downloaded launcher but still uses the
   # profile's launcher package/home-activity for set-home and verification.
+  # The pinned SHA-256 belongs to the downloaded build, so it does not apply to a
+  # user-supplied APK.
   if [[ -n "$USER_APK" ]]; then
+    [[ -f "$USER_APK" ]] || die "--apk file not found: $USER_APK"
     LAUNCHER_APK="$USER_APK"
     LAUNCHER_URL=""
+    LAUNCHER_SHA256=""
+    warn "using your own APK without hash verification: $USER_APK"
   fi
 
   log "Using '${PROFILE}' profile (launcher ${LAUNCHER_PKG})"
@@ -355,6 +440,10 @@ confirm() {
 # ----------------------------------------------------------------------------
 
 fetch_launcher() {
+  if [[ -n "$USER_APK" ]]; then
+    ok "using launcher APK: $LAUNCHER_APK"
+    return 0
+  fi
   if [[ -f "$LAUNCHER_APK" ]] && verify_sha "$LAUNCHER_APK"; then
     ok "launcher APK already present and verified: $LAUNCHER_APK"
     return 0
@@ -377,10 +466,179 @@ verify_sha() {
 
 install_launcher() {
   log "Installing launcher and setting it as HOME"
-  adbq install -r "$LAUNCHER_APK" && ok "installed $LAUNCHER_PKG"
-  adbq shell cmd package set-home-activity "$LAUNCHER_HOME_ACTIVITY" && ok "set-home-activity $LAUNCHER_HOME_ACTIVITY"
+  # Stop here on failure: the next phases disable the Facebook home surfaces,
+  # which would leave the device with no working home screen.
+  adbsh install -r "$LAUNCHER_APK" \
+    || die "launcher install failed. Nothing was disabled."
+  ok "installed $LAUNCHER_PKG"
+  adbsh shell cmd package set-home-activity "$LAUNCHER_HOME_ACTIVITY" \
+    || die "set-home-activity failed. Nothing was disabled."
+  ok "set-home-activity $LAUNCHER_HOME_ACTIVITY"
   # Let the system pick the panel's natural landscape orientation.
   adbq shell settings put system accelerometer_rotation 1 || true
+}
+
+file_sha256() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+  else sha256sum "$1" | awk '{print $1}'; fi
+}
+
+# Print "<apk url> <sha256> <versionName> <versionCode>" for one package from an
+# F-Droid index-v1.jar, or exit 1 with a reason on stderr.
+resolve_repo_apk() {
+  local jar="$1" repo_url="$2" pkg="$3"
+  python3 -I - "$jar" "$repo_url" "$pkg" "$DEVICE_SDK" "$DEVICE_ABIS" <<'PY'
+import json, sys, zipfile
+jar, repo, pkg, sdk, abis = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4] or 0), set(sys.argv[5].split(","))
+idx = json.loads(zipfile.ZipFile(jar).read("index-v1.json"))
+app = next((a for a in idx["apps"] if a["packageName"] == pkg), None)
+if app is None:
+    sys.exit(f"{pkg} is not in {repo}")
+sugg = int(app.get("suggestedVersionCode") or 0)
+def fits(p):
+    if int(p.get("minSdkVersion", 1)) > sdk: return False
+    if "maxSdkVersion" in p and int(p["maxSdkVersion"]) < sdk: return False
+    native = set(p.get("nativecode", []))
+    return not native or bool(native & abis)
+apks = [p for p in idx["packages"].get(pkg, []) if fits(p) and (not sugg or p["versionCode"] <= sugg)]
+if not apks:
+    sys.exit(f"{pkg}: no version in {repo} fits sdk={sdk} abi={sys.argv[5]}")
+p = max(apks, key=lambda p: p["versionCode"])
+if p.get("hashType") != "sha256":
+    sys.exit(f"{pkg}: index has no sha256 hash")
+print(f"{repo}/{p['apkName']} {p['hash']} {p.get('versionName')} {p['versionCode']}")
+PY
+}
+
+# Print "<apk url> <sha256> <versionName> -" for Brave from its GitHub releases,
+# or exit 1 with a reason on stderr. Takes the newest release whose name starts
+# with "Release " and that is not marked prerelease: the prerelease flag alone
+# is not reliable (some Nightly builds are not flagged), and a new Release can
+# be flagged prerelease while its APKs are still missing. Brave's wiki
+# recommends Bravearm64Universal.apk for arm64 devices; BraveMonoarm.apk is
+# its 32-bit arm build. The hash is the "digest" GitHub stores for the asset.
+resolve_brave_apk() {
+  local json="$1"
+  python3 -I - "$json" "$DEVICE_ABIS" <<'PY'
+import json, sys
+abis = sys.argv[2].split(",")
+if "arm64-v8a" in abis: want = "Bravearm64Universal.apk"
+elif "armeabi-v7a" in abis: want = "BraveMonoarm.apk"
+else: sys.exit(f"Brave: no APK for abi={sys.argv[2]}")
+for r in json.load(open(sys.argv[1])):
+    if r.get("draft") or r.get("prerelease") or not r.get("name", "").startswith("Release "):
+        continue
+    a = next((a for a in r["assets"] if a["name"] == want), None)
+    if a is None:
+        continue
+    digest = a.get("digest") or ""
+    if not digest.startswith("sha256:"):
+        sys.exit(f"Brave {r['tag_name']}: GitHub has no sha256 digest for {want}")
+    print(f"{a['browser_download_url']} {digest[7:]} {r['tag_name']} -")
+    sys.exit(0)
+sys.exit(f"Brave: no stable release with {want} in the newest releases")
+PY
+}
+
+install_extra_apps() {
+  log "Installing extra apps (IzzyOnDroid, F-Droid, Brave GitHub releases)"
+  command -v python3 >/dev/null 2>&1 || { warn "python3 not found on this PC. Skipping extra apps."; return 0; }
+  local work repo jar entry pkg grant info url sha vname vcode apk
+  work="$(mktemp -d "${TMPDIR:-/tmp}/unmetaportal-apps.XXXXXX")"
+  declare -A jars=()
+  for repo in "${REPO_ORDER[@]}"; do
+    jar="$work/$repo-index-v1.jar"
+    if curl -fsSL -o "$jar" "${REPO_URLS[$repo]}/index-v1.jar"; then
+      jars[$repo]="$jar"
+    else
+      warn "could not download the index of ${REPO_URLS[$repo]}"
+    fi
+  done
+  for entry in "${EXTRA_APPS[@]}"; do
+    IFS='|' read -r repo pkg grant <<<"$entry"
+    if [[ "$repo" == "brave" ]]; then
+      if ! curl -fsSL -o "$work/brave-releases.json" \
+          "https://api.github.com/repos/brave/brave-browser/releases?per_page=30"; then
+        warn "skip $pkg: could not read Brave's GitHub releases"; continue
+      fi
+      if ! info="$(resolve_brave_apk "$work/brave-releases.json" 2>&1)"; then
+        warn "skip $pkg: $info"; continue
+      fi
+    else
+      # IzzyOnDroid first, then F-Droid (REPO_ORDER).
+      local src why=""
+      info=""
+      for src in "${REPO_ORDER[@]}"; do
+        [[ -n "${jars[$src]:-}" ]] || { why+=" no index for $src;"; continue; }
+        if info="$(resolve_repo_apk "${jars[$src]}" "${REPO_URLS[$src]}" "$pkg" 2>&1)"; then
+          repo="$src"; break
+        fi
+        why+=" $info;"; info=""
+      done
+      [[ -n "$info" ]] || { warn "skip $pkg:$why"; continue; }
+    fi
+    read -r url sha vname vcode <<<"$info"
+    log "$pkg $vname ($vcode) from $repo"
+    if [[ $DRY_RUN -eq 1 ]]; then
+      printf '   [dry-run] curl -o %s %s (sha256 %s)\n' "$pkg.apk" "$url" "$sha" >&2
+    else
+      apk="$work/$pkg.apk"
+      curl -fsSL -o "$apk" "$url" || { warn "download failed: $url"; continue; }
+      [[ "$(file_sha256 "$apk")" == "$sha" ]] || { warn "sha256 mismatch for $pkg. Not installed."; continue; }
+    fi
+    adbsh install -r "${apk:-$pkg.apk}" && ok "installed $pkg $vname" \
+      || { warn "install failed for $pkg (older than the installed version?)"; continue; }
+    if [[ "$grant" == "1" ]]; then
+      adbsh shell appops set "$pkg" REQUEST_INSTALL_PACKAGES allow \
+        && ok "$pkg may install apps" || warn "could not grant install permission to $pkg"
+    fi
+  done
+  rm -rf "$work"
+}
+
+# RethinkDNS (no-root firewall, local VPN). Pre-approves the VPN consent
+# dialog, makes it the always-on VPN with lockdown ("block connections without
+# VPN", so nothing leaks before it starts), and exempts it from battery
+# optimization so Android does not stop it. Always-on and lockdown take effect
+# after the next restart. The firewall rules themselves are set in the app.
+configure_firewall() {
+  if [[ $DRY_RUN -eq 0 ]] && ! adb "${ADB_ARGS[@]}" shell pm list packages "$FIREWALL_PKG" 2>/dev/null | tr -d '\r' | grep -qx "package:$FIREWALL_PKG"; then
+    warn "$FIREWALL_PKG is not installed. Skipping firewall setup."
+    return 0
+  fi
+  log "Configuring $FIREWALL_PKG as always-on VPN firewall"
+  adbsh shell appops set "$FIREWALL_PKG" ACTIVATE_VPN allow \
+    && ok "VPN consent granted" || warn "could not grant VPN consent"
+  adbsh shell settings put secure always_on_vpn_app "$FIREWALL_PKG" \
+    && ok "always-on VPN app set" || warn "could not set always-on VPN"
+  adbsh shell settings put secure always_on_vpn_lockdown 1 \
+    && ok "lockdown on (no traffic without the VPN)" || warn "could not set lockdown"
+  adbsh shell dumpsys deviceidle whitelist "+$FIREWALL_PKG" >/dev/null \
+    && ok "battery optimization off for $FIREWALL_PKG" || warn "could not exempt from battery optimization"
+  # RethinkDNS handles DNS itself; Android's Private DNS ("Automatic" by
+  # default) must be off. The Settings screen for it does not work on Portal.
+  adbsh shell settings put global private_dns_mode off \
+    && ok "Android Private DNS off" || warn "could not turn off Private DNS"
+}
+
+# Turn Bluetooth off as set by BLUETOOTH_MODE (aloha only). `svc bluetooth
+# disable` works on the Portal's Android 10; `cmd bluetooth_manager` has no
+# implementation there.
+disable_bluetooth() {
+  [[ "$PROFILE" == "aloha" ]] || return 0
+  case "$BLUETOOTH_MODE" in
+    keep) return 0 ;;
+    off-now|disable-package) ;;
+    *) warn "unknown BLUETOOTH_MODE '$BLUETOOTH_MODE'; Bluetooth not changed"; return 0 ;;
+  esac
+  log "Turning Bluetooth off ($BLUETOOTH_MODE)"
+  adbq shell svc bluetooth disable \
+    && ok "Bluetooth off now" || warn "could not switch Bluetooth off now"
+  if [[ "$BLUETOOTH_MODE" == "disable-package" ]]; then
+    adbsh shell pm disable-user --user 0 "$BLUETOOTH_PKG" \
+      && ok "disabled $BLUETOOTH_PKG (Bluetooth stays off after restart)" \
+      || warn "could not disable $BLUETOOTH_PKG"
+  fi
 }
 
 disable_home_surfaces() {
@@ -417,6 +675,27 @@ disable_package_verifier() {
     || warn "could not set package_verifier_enable"
 }
 
+# Replace the firmware's time server (time.facebook.com). Takes effect at the
+# next restart.
+set_time_server() {
+  [[ -n "$NTP_SERVER" ]] || return 0
+  log "Setting the time server to $NTP_SERVER (active after restart)"
+  adbsh shell settings put global ntp_server "$NTP_SERVER" \
+    && ok "ntp_server=$NTP_SERVER" || warn "could not set ntp_server"
+}
+
+# Turn off Android's internet check (captive portal / network validation).
+# At boot the clock is wrong until the time sync runs, so HTTPS (including the
+# check itself) fails; Android then permanently disables the saved Wi-Fi network
+# (NETWORK_SELECTION_DISABLED_NO_INTERNET_PERMANENT) and the time sync never
+# gets a network. captive_portal_mode=0 ("ignore") skips the check, which also
+# stops those check requests from leaving the device.
+disable_network_check() {
+  log "Turning off Android's internet check (captive portal detection)"
+  adbsh shell settings put global captive_portal_mode 0 \
+    && ok "captive_portal_mode=0" || warn "could not set captive_portal_mode"
+}
+
 refresh_launcher() {
   # The launcher caches its app list on first scan, which happens at install
   # time — before the disable steps above run. Without this it keeps showing
@@ -429,12 +708,13 @@ refresh_launcher() {
 }
 
 remove_account_records() {
-  local helper_dir helper_remote
+  local helper_dir helper_local helper_remote
   helper_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  helper_local="$helper_dir/tools/portal-remove-facebook-accounts.sh"
   helper_remote="/data/local/tmp/portal-remove-facebook-accounts.sh"
 
-  if [[ ! -f "$helper_dir/tools/portal-remove-facebook-accounts.sh" ]]; then
-    die "missing helper: $helper_dir/tools/portal-remove-facebook-accounts.sh"
+  if [[ ! -f "$helper_local" ]]; then
+    die "missing helper: $helper_local"
   fi
 
   cat <<EOF
@@ -454,7 +734,7 @@ EOF
 
   log "Preparing Facebook authenticator account cleanup"
   adbq shell pm enable com.facebook.alohaservices.alohausers || true
-  adbq push "$helper_dir/tools/portal-remove-facebook-accounts.sh" "$helper_remote"
+  adbq push "$helper_local" "$helper_remote"
   adbsh shell sh "$helper_remote"
   adbq shell pm disable-user --user 0 com.facebook.alohaservices.alohausers || true
   ok "disabled com.facebook.alohaservices.alohausers"
@@ -464,11 +744,27 @@ verify() {
   [[ $DRY_RUN -eq 1 ]] && return 0
   log "Verifying"
   local home
-  home="$(adb "${ADB_ARGS[@]}" shell cmd package resolve-activity -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | grep -iE 'packageName=' | head -1 | tr -d '\r')"
+  home="$(adb "${ADB_ARGS[@]}" shell cmd package resolve-activity -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | { grep -iE 'packageName=' || true; } | head -1 | tr -d '\r')"
   printf '   HOME resolves to:%s\n' "${home#*packageName=}"
   [[ "$home" == *"$LAUNCHER_PKG"* ]] && ok "launcher is the default home" || warn "launcher is NOT resolving as home — check manually."
   adb "${ADB_ARGS[@]}" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
   adb "${ADB_ARGS[@]}" shell input keyevent KEYCODE_HOME   >/dev/null 2>&1 || true
+  if [[ $KEEP_VERIFIER -eq 0 && "$MODE" == "convert" ]]; then
+    local verifier
+    verifier="$(adb "${ADB_ARGS[@]}" shell settings get global package_verifier_enable 2>/dev/null | tr -d '\r')"
+    printf '   package_verifier_enable: %s\n' "${verifier:-unknown}"
+    [[ "$verifier" == "0" ]] && ok "package verifier is off" \
+      || warn "package verifier is still on. App store installs will fail."
+  fi
+  if [[ $INSTALL_EXTRA_APPS -eq 1 && "$MODE" == "convert" ]]; then
+    local vpn_app vpn_lock
+    vpn_app="$(adb "${ADB_ARGS[@]}" shell settings get secure always_on_vpn_app 2>/dev/null | tr -d '\r')"
+    vpn_lock="$(adb "${ADB_ARGS[@]}" shell settings get secure always_on_vpn_lockdown 2>/dev/null | tr -d '\r')"
+    printf '   always-on VPN: %s, lockdown: %s\n' "${vpn_app:-unknown}" "${vpn_lock:-unknown}"
+    [[ "$vpn_app" == "$FIREWALL_PKG" && "$vpn_lock" == "1" ]] \
+      && ok "firewall is set as always-on VPN (active after restart)" \
+      || warn "firewall is NOT set as always-on VPN with lockdown"
+  fi
   local account_count
   account_count="$(adb "${ADB_ARGS[@]}" shell dumpsys account 2>/dev/null | sed -n 's/^  Accounts: //p' | head -1 | tr -d '\r')"
   printf '   AccountManager active accounts: %s\n' "${account_count:-unknown}"
@@ -482,12 +778,24 @@ verify() {
 
 revert() {
   log "Reverting: re-enabling all Facebook packages and restoring the FB home"
-  for p in "${HOME_SURFACES[@]}" "${DISABLE_PKGS[@]}"; do
+  # alohausers is disabled by the account-cleanup phase, so enable it as well.
+  for p in "${HOME_SURFACES[@]}" "${DISABLE_PKGS[@]}" com.facebook.alohaservices.alohausers; do
     adbq shell pm enable "$p" && ok "enabled $p" || true
   done
   adbq shell cmd package set-home-activity "$FB_HOME_ACTIVITY" || true
   adbq shell settings put global package_verifier_enable 1 \
     && ok "package verifier turned back on" || true
+  adbq shell settings delete global ntp_server || true
+  ok "time server reset to the firmware default"
+  adbq shell settings delete global captive_portal_mode || true
+  ok "Android internet check back to default"
+  adbq shell settings delete secure always_on_vpn_app || true
+  adbq shell settings delete secure always_on_vpn_lockdown || true
+  adbq shell settings delete global private_dns_mode || true
+  ok "always-on VPN, lockdown and Private DNS override removed"
+  if [[ "$PROFILE" == "aloha" ]]; then
+    adbq shell pm enable "$BLUETOOTH_PKG" && ok "enabled $BLUETOOTH_PKG" || true
+  fi
   ok "FB home restored. (Data wiped by account cleanup is NOT restored.)"
   warn "You may want to: adb uninstall $LAUNCHER_PKG"
 }
@@ -513,13 +821,23 @@ cat <<EOF
 
 This will, on the connected Portal (${PROFILE} profile):
   1. Install ${LAUNCHER_PKG} and make it the home screen
-  2. Disable the Facebook home surface(s) + AbilityCenter
-  3. Disable Messenger/WhatsApp/feed/contacts/etc.
-  4. Optionally wipe Facebook session/app data and remove OS-level Facebook
+  2. Install the extra apps (EXTRA_APPS; skip with --no-extra-apps) and let
+     F-Droid Basic, Aurora Store, Obtainium and Brave install apps;
+     set up RethinkDNS as always-on VPN firewall with lockdown, and turn
+     off Android Private DNS
+  3. Disable the Facebook home surface(s) + AbilityCenter
+  4. Disable Messenger/WhatsApp/feed/contacts/etc.
+  5. Optionally wipe Facebook session/app data and remove OS-level Facebook
      accounts (--with-account-cleanup). Without it, the session data stays
      on the device so ADB can be re-enabled after a restart.
-  5. Turn off the Facebook package verifier so app stores can install apps
-  6. Refresh the launcher so the disabled apps disappear from its app list
+  6. Turn off the Facebook package verifier so app stores can install apps
+     (skip with --keep-verifier)
+  7. Set the time server to NTP_SERVER instead of time.facebook.com
+  8. Turn off Android's internet check, so the Wi-Fi network is not disabled
+     while the clock is still wrong at boot
+  9. Turn Bluetooth off (BLUETOOTH_MODE; Portal/Portal+ only, the Portal TV
+     remote needs it)
+ 10. Refresh the launcher so the disabled apps disappear from its app list
 
 Reversible with: $0 --revert   (wiped account data is NOT restorable)
 EOF
@@ -527,16 +845,37 @@ confirm "Proceed?"
 
 fetch_launcher
 install_launcher
+if [[ $INSTALL_EXTRA_APPS -eq 1 ]]; then
+  install_extra_apps
+  configure_firewall
+fi
 disable_home_surfaces
 disable_apps
 if [[ $RUN_ACCOUNT_CLEANUP -eq 1 ]]; then
   remove_account_records
 fi
-disable_package_verifier
+if [[ $KEEP_VERIFIER -eq 0 ]]; then
+  disable_package_verifier
+fi
+set_time_server
+disable_network_check
+disable_bluetooth
 refresh_launcher
 verify
 
 log "Done. The Portal should now boot to ${LAUNCHER_PKG} with no Facebook account UI."
+
+# Two launcher entries belong to com.facebook.alohaapps.settings, which must stay
+# enabled (it holds the Meta debug menu with the ADB toggle). The shell cannot
+# disable single activities, and Lawnchair's hidden-apps list is in its private
+# data, so they can only be hidden by hand. refresh_launcher clears that list.
+if [[ "$PROFILE" == "aloha" ]]; then
+  warn "Hide these two entries by hand in Lawnchair's hidden-apps setting:"
+  warn "  Help      (com.facebook.alohaapps.settings / ...help.HelpActivity)"
+  warn "  Settings  (the one that says \"app isn't installed\";"
+  warn "             com.facebook.alohaapps.settings / ...debug.launcher.MainActivity)"
+  warn "Running this script again clears Lawnchair's settings, so repeat this step."
+fi
 
 # ----------------------------------------------------------------------------
 # CAVEATS (read me)
